@@ -11,6 +11,9 @@
 
 import base64
 import hmac
+import queue
+import time
+import threading
 import http.client
 import urllib.error
 import urllib.parse
@@ -135,6 +138,88 @@ class XmlSerializer(object):
 
         return obj
 
+class BaseConnectionPool:
+    def __init__(self, host, port=None, maxsize=10, timeout=None):
+        if not hasattr(self, "connection_class"):
+            raise NotImplementedError(
+                "Subclasses of BaseConnectionPool must define 'connection_class'"
+            )
+
+        self.host = host
+        self.port = port
+        self.maxsize = maxsize
+        self.timeout = timeout
+
+        # The pool is a thread-safe queue to hold idle, ready-to-use connections.
+        self.pool = queue.Queue(maxsize)
+
+        # A lock to protect the count of total connections created, ensuring
+        # we don't exceed 'maxsize'.
+        self._lock = threading.Lock()
+        self._connections_created = 0
+
+    def _create_connection(self):
+        """Creates a new connection object using the defined connection_class."""
+        conn = self.connection_class(self.host, self.port, timeout=self.timeout)
+        self._connections_created += 1
+        print(
+            f"[{threading.current_thread().name}] Created new connection. "
+            f"Total: {self._connections_created}"
+        )
+        return conn
+
+    def get_connection(self):
+        """
+        Gets a connection from the pool.
+
+        If the pool has an idle connection, it is returned. If the pool is
+        empty and the connection limit ('maxsize') has not been reached, a new
+        connection is created. If the pool is empty and the limit has been
+        reached, this call will block until a connection is returned to the pool.
+        """
+        try:
+            # First, try to get a connection from the queue without waiting.
+            return self.pool.get_nowait()
+        except queue.Empty:
+            # The pool is empty. We need to decide whether to create a new
+            # connection or wait for one to be returned.
+            with self._lock:
+                if self._connections_created < self.maxsize:
+                    # We are allowed to create more connections.
+                    return self._create_connection()
+
+            # We are at the maximum number of connections. Wait for one to become available.
+            print(
+                f"[{threading.current_thread().name}] Pool empty and max size reached. "
+                "Waiting for a connection..."
+            )
+            return self.pool.get(block=True)
+
+    def put_connection(self, conn):
+        """
+        Returns a connection to the pool, making it available for reuse.
+        """
+        try:
+            self.pool.put_nowait(conn)
+        except queue.Full:
+            # This can happen in rare race conditions. If the pool is full,
+            # it's safe to just close the connection.
+            print(
+                f"[{threading.current_thread().name}] Pool is full. Closing extraneous connection."
+            )
+            conn.close()
+            with self._lock:
+                self._connections_created -= 1
+
+
+class HTTPConnectionPool(BaseConnectionPool):
+    """A connection pool for http.client.HTTPConnection."""
+    connection_class = http.client.HTTPConnection
+
+
+class HTTPSConnectionPool(BaseConnectionPool):
+    """A connection pool for http.client.HTTPSConnection."""
+    connection_class = http.client.HTTPSConnection
 
 class NetworkClient(object):
     def __init__(self, endpoint, credentials):
@@ -143,6 +228,8 @@ class NetworkClient(object):
         self.maxredirects = 5
         self.secure = self.endpoint_secure(endpoint)
         self.proxy = None
+        self.http_connection_pool = None
+        self.https_connection_pool = None
 
     def endpoint_secure(self, endpoint):
         """Determines type of connection based on HTTP or HTTPS in endpoint path"""
@@ -182,8 +269,13 @@ class NetworkClient(object):
 
     def setup_connection(self, target):
         if self.secure:
-            return http.client.HTTPSConnection(target)
-        return http.client.HTTPConnection(target)
+            if not self.https_connection_pool:
+                self.https_connection_pool = HTTPSConnectionPool(target)
+            return self.https_connection_pool.get_connection()
+        else:
+            if not self.http_connection_pool:
+                self.http_connection_pool = HTTPConnectionPool(target)
+            return self.http_connection_pool.get_connection()
 
     def send_request(self, request):
         """create http or https connection and send the DS3 request. Set the proxy if one is specified"""
@@ -265,21 +357,27 @@ class NetworkClient(object):
                 except Exception:
                     pass
                 retrycnt += 1
-                # Close previous connection; a new one will be created for the retry
+                # return previous connection to the pool; the retry will use another connection from the pool
                 try:
-                    conn.close()
+                    if self.secure:
+                        self.https_connection_pool.put_connection(conn)
+                    else:
+                        self.http_connection_pool.put_connection(conn)
                 except Exception:
                     pass
                 conn, resp = self._send_request_with_connection(request)
             yield resp
         finally:
-            # Ensure both response and connection are closed no matter what
+            # Ensure the response is closed and connection is returned to the pool no matter what
             try:
                 resp.close()
             except Exception:
                 pass
             try:
-                conn.close()
+                if self.secure:
+                    self.https_connection_pool.put_connection(conn)
+                else:
+                    self.http_connection_pool.put_connection(conn)
             except Exception:
                 pass
 
